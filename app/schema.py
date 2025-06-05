@@ -1,0 +1,150 @@
+import uuid
+import enum
+from typing import Optional
+
+import strawberry
+from strawberry.types import Info
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from app.database import async_session
+from app.models import (
+    User as UserModel,
+    Content as ContentModel,
+    Interaction as InteractionModel,
+    Recommendation as RecommendationModel,
+    InteractionType,
+)
+
+
+@strawberry.enum
+class InteractionTypeGQL(enum.Enum):
+    VIEW = "view"
+    LIKE = "like"
+    SHARE = "share"
+    BOOKMARK = "bookmark"
+    CLICK = "click"
+
+
+@strawberry.type
+class UserType:
+    id: strawberry.ID
+    username: str
+    email: str
+    preferences: list[str]
+
+
+@strawberry.type
+class ContentType:
+    id: strawberry.ID
+    title: str
+    body: str
+    category: str
+    tags: list[str]
+    popularity_score: float
+
+
+@strawberry.type
+class RecommendationType:
+    id: strawberry.ID
+    content: ContentType
+    score: float
+    reasoning: str
+
+
+@strawberry.type
+class InteractionResponse:
+    success: bool
+    message: str
+
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    async def user(self, id: strawberry.ID) -> Optional[UserType]:
+        async with async_session() as session:
+            result = await session.execute(
+                select(UserModel).where(UserModel.id == uuid.UUID(id))
+            )
+            user = result.scalar_one_or_none()
+            if not user:
+                return None
+            return UserType(
+                id=strawberry.ID(str(user.id)),
+                username=user.username,
+                email=user.email,
+                preferences=user.preferences or [],
+            )
+
+    @strawberry.field
+    async def content(self, id: strawberry.ID) -> Optional[ContentType]:
+        async with async_session() as session:
+            result = await session.execute(
+                select(ContentModel).where(ContentModel.id == uuid.UUID(id))
+            )
+            content = result.scalar_one_or_none()
+            if not content:
+                return None
+            return ContentType(
+                id=strawberry.ID(str(content.id)),
+                title=content.title,
+                body=content.body,
+                category=content.category,
+                tags=content.tags or [],
+                popularity_score=content.popularity_score,
+            )
+
+    @strawberry.field
+    async def recommendations(
+        self, user_id: strawberry.ID, limit: int = 10
+    ) -> list[RecommendationType]:
+        async with async_session() as session:
+            result = await session.execute(
+                select(RecommendationModel)
+                .options(selectinload(RecommendationModel.content))
+                .where(RecommendationModel.user_id == uuid.UUID(user_id))
+                .order_by(RecommendationModel.score.desc())
+                .limit(limit)
+            )
+            recs = result.scalars().all()
+            return [
+                RecommendationType(
+                    id=strawberry.ID(str(rec.id)),
+                    content=ContentType(
+                        id=strawberry.ID(str(rec.content.id)),
+                        title=rec.content.title,
+                        body=rec.content.body,
+                        category=rec.content.category,
+                        tags=rec.content.tags or [],
+                        popularity_score=rec.content.popularity_score,
+                    ),
+                    score=rec.score,
+                    reasoning=rec.reasoning,
+                )
+                for rec in recs
+            ]
+
+
+@strawberry.type
+class Mutation:
+    @strawberry.mutation
+    async def record_interaction(
+        self,
+        user_id: strawberry.ID,
+        content_id: strawberry.ID,
+        interaction_type: InteractionTypeGQL,
+    ) -> InteractionResponse:
+        async with async_session() as session:
+            interaction = InteractionModel(
+                user_id=uuid.UUID(user_id),
+                content_id=uuid.UUID(content_id),
+                interaction_type=InteractionType(interaction_type.value),
+            )
+            session.add(interaction)
+            await session.commit()
+            return InteractionResponse(
+                success=True, message="Interaction recorded"
+            )
+
+
+schema = strawberry.Schema(query=Query, mutation=Mutation)
