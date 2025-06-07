@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.database import async_session
+from app.cache import get_cached, set_cached, invalidate_user_recommendations, _build_cache_key
 from app.models import (
     User as UserModel,
     Content as ContentModel,
@@ -98,6 +99,26 @@ class Query:
     async def recommendations(
         self, user_id: strawberry.ID, limit: int = 10
     ) -> list[RecommendationType]:
+        cache_key = _build_cache_key("recommendations", user_id=str(user_id), limit=limit)
+        cached = await get_cached(cache_key)
+        if cached is not None:
+            return [
+                RecommendationType(
+                    id=strawberry.ID(r["id"]),
+                    content=ContentType(
+                        id=strawberry.ID(r["content"]["id"]),
+                        title=r["content"]["title"],
+                        body=r["content"]["body"],
+                        category=r["content"]["category"],
+                        tags=r["content"]["tags"],
+                        popularity_score=r["content"]["popularity_score"],
+                    ),
+                    score=r["score"],
+                    reasoning=r["reasoning"],
+                )
+                for r in cached
+            ]
+
         async with async_session() as session:
             result = await session.execute(
                 select(RecommendationModel)
@@ -107,7 +128,7 @@ class Query:
                 .limit(limit)
             )
             recs = result.scalars().all()
-            return [
+            recommendations = [
                 RecommendationType(
                     id=strawberry.ID(str(rec.id)),
                     content=ContentType(
@@ -123,6 +144,26 @@ class Query:
                 )
                 for rec in recs
             ]
+
+            cache_payload = [
+                {
+                    "id": str(rec.id),
+                    "content": {
+                        "id": str(rec.content.id),
+                        "title": rec.content.title,
+                        "body": rec.content.body,
+                        "category": rec.content.category,
+                        "tags": rec.content.tags or [],
+                        "popularity_score": rec.content.popularity_score,
+                    },
+                    "score": rec.score,
+                    "reasoning": rec.reasoning,
+                }
+                for rec in recs
+            ]
+            await set_cached(cache_key, cache_payload)
+
+            return recommendations
 
 
 @strawberry.type
@@ -142,9 +183,11 @@ class Mutation:
             )
             session.add(interaction)
             await session.commit()
-            return InteractionResponse(
-                success=True, message="Interaction recorded"
-            )
+
+        await invalidate_user_recommendations(str(user_id))
+        return InteractionResponse(
+            success=True, message="Interaction recorded"
+        )
 
 
 schema = strawberry.Schema(query=Query, mutation=Mutation)
